@@ -91,6 +91,29 @@ export function mixToMono(samples, channels) {
   return mono;
 }
 
+
+export function chunkMonoAudio(mono, chunkSize, hopSize = chunkSize) {
+  if (!(mono instanceof Float32Array)) {
+    throw new TypeError("Mono audio must be supplied as a Float32Array.");
+  }
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
+    throw new Error("chunkSize must be a positive integer.");
+  }
+  if (!Number.isSafeInteger(hopSize) || hopSize <= 0 || hopSize > chunkSize) {
+    throw new Error("hopSize must be a positive integer no larger than chunkSize.");
+  }
+  if (mono.length === 0) return [];
+
+  const chunks = [];
+  for (let start = 0; start < mono.length; start += hopSize) {
+    const chunk = new Float32Array(chunkSize);
+    chunk.set(mono.subarray(start, Math.min(start + chunkSize, mono.length)));
+    chunks.push({ start, data: chunk, validLength: Math.min(chunkSize, mono.length - start) });
+    if (start + chunkSize >= mono.length) break;
+  }
+  return chunks;
+}
+
 function prepareModelInput({ samples, sampleRate, channels }, manifest) {
   if (!Number.isSafeInteger(sampleRate) || sampleRate <= 0) {
     throw new Error("Audio sample rate must be a positive integer.");
