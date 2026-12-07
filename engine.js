@@ -91,7 +91,6 @@ export function mixToMono(samples, channels) {
   return mono;
 }
 
-
 export function chunkMonoAudio(mono, chunkSize, hopSize = chunkSize) {
   if (!(mono instanceof Float32Array)) {
     throw new TypeError("Mono audio must be supplied as a Float32Array.");
@@ -112,6 +111,41 @@ export function chunkMonoAudio(mono, chunkSize, hopSize = chunkSize) {
     if (start + chunkSize >= mono.length) break;
   }
   return chunks;
+}
+
+export function overlapAddMonoChunks(chunks, outputLength, hopSize) {
+  if (!Array.isArray(chunks)) throw new TypeError("chunks must be an array.");
+  if (!Number.isSafeInteger(outputLength) || outputLength < 0) {
+    throw new Error("outputLength must be a non-negative integer.");
+  }
+  if (!Number.isSafeInteger(hopSize) || hopSize <= 0) {
+    throw new Error("hopSize must be a positive integer.");
+  }
+  if (outputLength === 0) return new Float32Array(0);
+
+  const sums = new Float64Array(outputLength);
+  const weights = new Float64Array(outputLength);
+  for (const entry of chunks) {
+    if (!entry || !(entry.data instanceof Float32Array) || !Number.isSafeInteger(entry.start) || entry.start < 0) {
+      throw new Error("Each chunk must contain a Float32Array data field and a non-negative integer start.");
+    }
+    const validLength = entry.validLength === undefined ? entry.data.length : entry.validLength;
+    if (!Number.isSafeInteger(validLength) || validLength < 0 || validLength > entry.data.length) {
+      throw new Error("Chunk validLength must be within the supplied data length.");
+    }
+    for (let index = 0; index < validLength; index++) {
+      const outputIndex = entry.start + index;
+      if (outputIndex >= outputLength) break;
+      sums[outputIndex] += entry.data[index];
+      weights[outputIndex] += 1;
+    }
+  }
+
+  const output = new Float32Array(outputLength);
+  for (let index = 0; index < outputLength; index++) {
+    output[index] = weights[index] === 0 ? 0 : sums[index] / weights[index];
+  }
+  return output;
 }
 
 function prepareModelInput({ samples, sampleRate, channels }, manifest) {
