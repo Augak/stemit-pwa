@@ -244,6 +244,66 @@ export async function inspectLocalModel({
   }
 }
 
+/**
+ * Run a fixed-size local model over a longer mono recording and reconstruct
+ * each output with overlap-add. The model input shape must be [1, 1, N].
+ */
+export async function separateLongAudioWithLocalModel({
+  samples,
+  sampleRate,
+  channels,
+  modelUrl = "./models/stemit-vocal-separator.onnx",
+  manifestUrl = "./models/manifest.json",
+  onProgress = () => {}
+}) {
+  const ort = await loadLocalOnnxRuntime();
+  const manifest = await readManifest(manifestUrl);
+  const mono = mixToMono(samples, channels);
+  if (manifest.inputShape[0] !== 1 || manifest.inputShape[1] !== 1) {
+    throw new Error("Chunked inference requires a batch-1, mono model input.");
+  }
+  const chunkSize = manifest.inputShape[2];
+  if (manifest.sampleRate && sampleRate !== manifest.sampleRate) {
+    throw new Error(
+      "This model requires " + manifest.sampleRate + " Hz audio, but the selected audio is " +
+      sampleRate + " Hz. Resampling is not implemented yet."
+    );
+  }
+  const hopSize = Math.max(1, Math.floor(chunkSize / 2));
+  const chunks = chunkMonoAudio(mono, chunkSize, hopSize);
+  const session = await createValidatedSession(ort, modelUrl, manifest);
+  const outputChunks = Object.fromEntries(manifest.outputNames.map(name => [name, []]));
+
+  try {
+    for (let index = 0; index < chunks.length; index++) {
+      const chunk = chunks[index];
+      const input = new ort.Tensor("float32", chunk.data, manifest.inputShape);
+      const results = await session.run({ [manifest.inputName]: input });
+      for (const name of manifest.outputNames) {
+        outputChunks[name].push({
+          start: chunk.start,
+          validLength: chunk.validLength,
+          data: flattenAudioOutput(results?.[name]?.data, name, chunkSize)
+        });
+      }
+      onProgress(25 + Math.round(((index + 1) / chunks.length) * 60), "Separating audio chunk " + (index + 1) + " of " + chunks.length + "…");
+    }
+
+    const reconstructed = Object.fromEntries(
+      manifest.outputNames.map(name => [name, overlapAddMonoChunks(outputChunks[name], mono.length, hopSize)])
+    );
+    onProgress(90, "Preparing separated audio…");
+    return {
+      sampleRate,
+      channels: 1,
+      vocals: reconstructed[manifest.outputNames[0]],
+      instrumental: manifest.instrumentalOutputName ? reconstructed[manifest.instrumentalOutputName] : null
+    };
+  } finally {
+    await session.release?.();
+  }
+}
+
 export async function separateWithLocalModel({
   samples,
   sampleRate,
