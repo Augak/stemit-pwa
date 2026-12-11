@@ -91,6 +91,63 @@ export function mixToMono(samples, channels) {
   return mono;
 }
 
+export function chunkMonoAudio(mono, chunkSize, hopSize = chunkSize) {
+  if (!(mono instanceof Float32Array)) {
+    throw new TypeError("Mono audio must be supplied as a Float32Array.");
+  }
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
+    throw new Error("chunkSize must be a positive integer.");
+  }
+  if (!Number.isSafeInteger(hopSize) || hopSize <= 0 || hopSize > chunkSize) {
+    throw new Error("hopSize must be a positive integer no larger than chunkSize.");
+  }
+  if (mono.length === 0) return [];
+
+  const chunks = [];
+  for (let start = 0; start < mono.length; start += hopSize) {
+    const chunk = new Float32Array(chunkSize);
+    chunk.set(mono.subarray(start, Math.min(start + chunkSize, mono.length)));
+    chunks.push({ start, data: chunk, validLength: Math.min(chunkSize, mono.length - start) });
+    if (start + chunkSize >= mono.length) break;
+  }
+  return chunks;
+}
+
+export function overlapAddMonoChunks(chunks, outputLength, hopSize) {
+  if (!Array.isArray(chunks)) throw new TypeError("chunks must be an array.");
+  if (!Number.isSafeInteger(outputLength) || outputLength < 0) {
+    throw new Error("outputLength must be a non-negative integer.");
+  }
+  if (!Number.isSafeInteger(hopSize) || hopSize <= 0) {
+    throw new Error("hopSize must be a positive integer.");
+  }
+  if (outputLength === 0) return new Float32Array(0);
+
+  const sums = new Float64Array(outputLength);
+  const weights = new Float64Array(outputLength);
+  for (const entry of chunks) {
+    if (!entry || !(entry.data instanceof Float32Array) || !Number.isSafeInteger(entry.start) || entry.start < 0) {
+      throw new Error("Each chunk must contain a Float32Array data field and a non-negative integer start.");
+    }
+    const validLength = entry.validLength === undefined ? entry.data.length : entry.validLength;
+    if (!Number.isSafeInteger(validLength) || validLength < 0 || validLength > entry.data.length) {
+      throw new Error("Chunk validLength must be within the supplied data length.");
+    }
+    for (let index = 0; index < validLength; index++) {
+      const outputIndex = entry.start + index;
+      if (outputIndex >= outputLength) break;
+      sums[outputIndex] += entry.data[index];
+      weights[outputIndex] += 1;
+    }
+  }
+
+  const output = new Float32Array(outputLength);
+  for (let index = 0; index < outputLength; index++) {
+    output[index] = weights[index] === 0 ? 0 : sums[index] / weights[index];
+  }
+  return output;
+}
+
 function prepareModelInput({ samples, sampleRate, channels }, manifest) {
   if (!Number.isSafeInteger(sampleRate) || sampleRate <= 0) {
     throw new Error("Audio sample rate must be a positive integer.");
@@ -181,6 +238,66 @@ export async function inspectLocalModel({
       sampleRate: manifest.sampleRate || null,
       runtimeInputs: [...session.inputNames],
       runtimeOutputs: [...session.outputNames]
+    };
+  } finally {
+    await session.release?.();
+  }
+}
+
+/**
+ * Run a fixed-size local model over a longer mono recording and reconstruct
+ * each output with overlap-add. The model input shape must be [1, 1, N].
+ */
+export async function separateLongAudioWithLocalModel({
+  samples,
+  sampleRate,
+  channels,
+  modelUrl = "./models/stemit-vocal-separator.onnx",
+  manifestUrl = "./models/manifest.json",
+  onProgress = () => {}
+}) {
+  const ort = await loadLocalOnnxRuntime();
+  const manifest = await readManifest(manifestUrl);
+  const mono = mixToMono(samples, channels);
+  if (manifest.inputShape[0] !== 1 || manifest.inputShape[1] !== 1) {
+    throw new Error("Chunked inference requires a batch-1, mono model input.");
+  }
+  const chunkSize = manifest.inputShape[2];
+  if (manifest.sampleRate && sampleRate !== manifest.sampleRate) {
+    throw new Error(
+      "This model requires " + manifest.sampleRate + " Hz audio, but the selected audio is " +
+      sampleRate + " Hz. Resampling is not implemented yet."
+    );
+  }
+  const hopSize = Math.max(1, Math.floor(chunkSize / 2));
+  const chunks = chunkMonoAudio(mono, chunkSize, hopSize);
+  const session = await createValidatedSession(ort, modelUrl, manifest);
+  const outputChunks = Object.fromEntries(manifest.outputNames.map(name => [name, []]));
+
+  try {
+    for (let index = 0; index < chunks.length; index++) {
+      const chunk = chunks[index];
+      const input = new ort.Tensor("float32", chunk.data, manifest.inputShape);
+      const results = await session.run({ [manifest.inputName]: input });
+      for (const name of manifest.outputNames) {
+        outputChunks[name].push({
+          start: chunk.start,
+          validLength: chunk.validLength,
+          data: flattenAudioOutput(results?.[name]?.data, name, chunkSize)
+        });
+      }
+      onProgress(25 + Math.round(((index + 1) / chunks.length) * 60), "Separating audio chunk " + (index + 1) + " of " + chunks.length + "…");
+    }
+
+    const reconstructed = Object.fromEntries(
+      manifest.outputNames.map(name => [name, overlapAddMonoChunks(outputChunks[name], mono.length, hopSize)])
+    );
+    onProgress(90, "Preparing separated audio…");
+    return {
+      sampleRate,
+      channels: 1,
+      vocals: reconstructed[manifest.outputNames[0]],
+      instrumental: manifest.instrumentalOutputName ? reconstructed[manifest.instrumentalOutputName] : null
     };
   } finally {
     await session.release?.();
