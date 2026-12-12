@@ -148,10 +148,15 @@ export function overlapAddMonoChunks(chunks, outputLength, hopSize) {
   return output;
 }
 
-function prepareModelInput({ samples, sampleRate, channels }, manifest) {
+export function validateAudioSampleRate(sampleRate) {
   if (!Number.isSafeInteger(sampleRate) || sampleRate <= 0) {
     throw new Error("Audio sample rate must be a positive integer.");
   }
+  return sampleRate;
+}
+
+function prepareModelInput({ samples, sampleRate, channels }, manifest) {
+  validateAudioSampleRate(sampleRate);
   if (manifest.sampleRate && sampleRate !== manifest.sampleRate) {
     throw new Error(
       "This model requires " + manifest.sampleRate + " Hz audio, but the selected audio is " +
@@ -257,6 +262,7 @@ export async function separateLongAudioWithLocalModel({
   onProgress = () => {}
 }) {
   const ort = await loadLocalOnnxRuntime();
+  validateAudioSampleRate(sampleRate);
   const manifest = await readManifest(manifestUrl);
   const mono = mixToMono(samples, channels);
   if (manifest.inputShape[0] !== 1 || manifest.inputShape[1] !== 1) {
@@ -271,6 +277,8 @@ export async function separateLongAudioWithLocalModel({
   }
   const hopSize = Math.max(1, Math.floor(chunkSize / 2));
   const chunks = chunkMonoAudio(mono, chunkSize, hopSize);
+  if (chunks.length === 0) throw new Error("Audio contains no samples to separate.");
+  onProgress(5, "Preparing offline AI model…");
   const session = await createValidatedSession(ort, modelUrl, manifest);
   const outputChunks = Object.fromEntries(manifest.outputNames.map(name => [name, []]));
 
