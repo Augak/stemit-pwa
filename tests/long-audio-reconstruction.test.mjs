@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { overlapAddMonoChunks } from "../engine.js";
+import { overlapAddMonoChunks, validateAudioSampleRate } from "../engine.js";
 
 const chunks = [
   { start: 0, data: Float32Array.from([1, 2, 3, 4]), validLength: 4 },
@@ -17,3 +17,9 @@ assert.throws(
 );
 
 console.log("long-audio reconstruction contract tests passed");
+
+assert.equal(validateAudioSampleRate(44100), 44100);
+assert.throws(() => validateAudioSampleRate(0), /sample rate/);
+assert.throws(() => validateAudioSampleRate(44100.5), /sample rate/);
+
+console.log("sample-rate validation tests passed");
